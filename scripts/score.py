@@ -1,0 +1,92 @@
+"""Score word outputs on an eval list. Numbers only to stdout.
+
+Normalizer (frozen 2026-11-18): Whisper English normalizer (whisper_normalizer package, as on the pasketti-word
+card) on both reference and output. Clips whose normalized reference is empty (e.g. only "mm hmm") are left out
+and counted. WER = (S + D + I) / reference words, pooled. Per-child bootstrap (children resampled) of each
+system minus the baseline.
+
+    python -I scripts/score.py --clips <list.jsonl> --base qwen3asr=<hyps.jsonl> --sys pasketti=<hyps.jsonl>
+"""
+import argparse
+import collections
+import json
+
+import jiwer
+import numpy as np
+from whisper_normalizer.english import EnglishTextNormalizer
+
+NORM = EnglishTextNormalizer()
+
+
+def band(m):
+    if m is None:
+        return "unknown"
+    y = int(m // 12)
+    return str(y) if y <= 5 else "6-7" if y <= 7 else "8-10" if y <= 10 else "11+"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--clips", required=True)
+    ap.add_argument("--base", required=True, help="name=hyps.jsonl")
+    ap.add_argument("--sys", action="append", default=[])
+    ap.add_argument("--n-boot", type=int, default=1000)
+    ap.add_argument("--allow-partial", action="store_true", help="score only clips present in all outputs (smoke)")
+    a = ap.parse_args()
+
+    clips = {r["clip_id"]: r for r in map(json.loads, open(a.clips, encoding="utf-8"))}
+    specs = [a.base] + a.sys
+    names = [s.split("=", 1)[0] for s in specs]
+    hyps = {s.split("=", 1)[0]: {r["clip_id"]: r["hyp"] for r in map(json.loads, open(s.split("=", 1)[1], encoding="utf-8"))}
+            for s in specs}
+    ids = [c for c in clips if all(c in h for h in hyps.values())]
+    if len(ids) < len(clips) and not a.allow_partial:
+        raise SystemExit(f"outputs cover {len(ids)} of {len(clips)} clips: stop (use --allow-partial for smoke)")
+
+    empty = 0
+    # per (system, key, child): [ref words, S, D, I, clips]
+    acc = {n: collections.defaultdict(lambda: np.zeros(5)) for n in names}
+    for cid in ids:
+        r = clips[cid]
+        ref = NORM(r["ref"])
+        if not ref.strip():
+            empty += 1
+            continue
+        keys = [("all", "all"), ("corpus", r["corpus"]), ("age", band(r["age_months"])), ("group", r["group"])]
+        for n in names:
+            o = jiwer.process_words(ref, NORM(hyps[n][cid]) or "")
+            v = np.array([o.hits + o.substitutions + o.deletions, o.substitutions, o.deletions, o.insertions, 1])
+            for k in keys:
+                acc[n][(k, r["child"])] += v
+
+    def rate(x):
+        return (x[1] + x[2] + x[3]) / x[0]
+
+    print(f"clips scored: {len(ids) - empty} (empty after normalization: {empty}); baseline = {names[0]}")
+    print(f"{'':24s}" + "".join(f"{n:>34s}" for n in names))
+    print(f"{'':24s}" + "".join(f"{'WER   sub   del   ins  ins/clip':>34s}" for _ in names))
+    groups = sorted({k for k, _ in acc[names[0]]}, key=lambda k: (["all", "group", "age", "corpus"].index(k[0]), k[1]))
+    last = None
+    for k in groups:
+        if k[0] != last:
+            print(f"-- by {k[0]}")
+            last = k[0]
+        cells = []
+        for n in names:
+            t = sum(v for (kk, _), v in acc[n].items() if kk == k)
+            cells.append(f"{rate(t):6.3f} {t[1] / t[0]:5.3f} {t[2] / t[0]:5.3f} {t[3] / t[0]:5.3f} {t[3] / t[4]:6.2f}  ")
+        nk = len({c for (kk, c) in acc[names[0]] if kk == k})
+        print(f"{k[1] + f' ({nk} ch)':24s}" + "".join(f"{c:>34s}" for c in cells))
+
+    kids = sorted(c for (kk, c) in acc[names[0]] if kk == ("all", "all"))
+    M = {n: np.array([acc[n][(("all", "all"), c)] for c in kids]) for n in names}
+    idx = np.random.default_rng(0).integers(0, len(kids), size=(a.n_boot, len(kids)))
+    for n in names[1:]:
+        d = rate(M[n].sum(0)) - rate(M[names[0]].sum(0))
+        bs = [rate(M[n][i].sum(0)) - rate(M[names[0]][i].sum(0)) for i in idx]
+        lo, hi = np.percentile(bs, [2.5, 97.5])
+        print(f"{n} - {names[0]}: WER {d:+.4f} [{lo:+.4f}, {hi:+.4f}] ({len(kids)} children)")
+
+
+if __name__ == "__main__":
+    main()
