@@ -18,6 +18,9 @@ import numpy as np
 SR = 16000
 
 
+CUTS = "/projects/p32576/simron/scratch/orthographic/cuts"
+
+
 def load_audio(rows):
     """rows -> list of float32 arrays, same order."""
     out = [None] * len(rows)
@@ -25,6 +28,8 @@ def load_audio(rows):
     for i, r in enumerate(rows):
         if "path" in r:
             out[i] = librosa.load(r["path"], sr=SR, mono=True)[0]
+        elif os.path.exists(os.path.join(CUTS, r["clip_id"] + ".wav")):   # pre-cut (scripts/precut.py)
+            out[i] = librosa.load(os.path.join(CUTS, r["clip_id"] + ".wav"), sr=SR, mono=True)[0]
         else:
             by_src[r["source_path"]].append(i)
     for src, idx in by_src.items():
@@ -61,6 +66,16 @@ def main():
     rows.sort(key=lambda r: (r.get("source_path", ""), r.get("start") or 0))
     if a.limit:
         rows = rows[: a.limit]
+    done = {}
+    if os.path.exists(a.out + ".tmp"):   # resume a crashed run
+        for l in open(a.out + ".tmp", encoding="utf-8"):
+            try:
+                r = json.loads(l)
+                done[r["clip_id"]] = l
+            except json.JSONDecodeError:
+                break
+    rows = [r for r in rows if r["clip_id"] not in done]
+    print(f"resuming: {len(done)} clips already done", flush=True)
     print(f"model {a.model}; {len(rows)} clips", flush=True)
     asr = Qwen3ASRModel.LLM(a.model, gpu_memory_utilization=a.gpu_mem,
                             max_inference_batch_size=a.batch_size, max_new_tokens=a.max_new_tokens)
@@ -68,6 +83,7 @@ def main():
     fd = os.open(a.out + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     t0 = time.time()
     with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("".join(done.values()))
         for s in range(0, len(rows), a.chunk_size):
             chunk = rows[s: s + a.chunk_size]
             audio = load_audio(chunk)
