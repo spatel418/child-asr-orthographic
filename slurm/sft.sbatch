@@ -18,7 +18,7 @@ export HF_HOME=/projects/p32576/simron/hf_cache HF_HUB_OFFLINE=1 TRANSFORMERS_OF
 unset TRANSFORMERS_CACHE
 PY=/projects/p32576/simron/envs/pasketti-word/bin/python
 mkdir -p "$RUN_DIR"
-echo "job $SLURM_JOB_ID host $(hostname) commit $(git rev-parse --short HEAD) run $RUN_DIR"
+echo "job $SLURM_JOB_ID host $(hostname) commit $(cat .git/$(cut -d" " -f2 .git/HEAD) | cut -c1-7) run $RUN_DIR"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 set +e
 $PY -I scripts/sft.py --run-dir "$RUN_DIR" --time-limit-min "${TLIM:-2835}" "$@"

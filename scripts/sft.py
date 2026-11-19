@@ -77,15 +77,17 @@ class Collator:
     def __call__(self, feats: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
         audios = [librosa.load(f["audio"], sr=SR, mono=True)[0] for f in feats]
         eos = self.processor.tokenizer.eos_token or ""
+        # The processor pads on the LEFT by default; the prefix mask below needs right padding.
         full = self.processor(text=[self.prefix_text + f["target"] + eos for f in feats], audio=audios,
-                              return_tensors="pt", padding=True, truncation=False)
+                              return_tensors="pt", padding=True, padding_side="right", truncation=False)
         pre = self.processor(text=[self.prefix_text] * len(feats), audio=audios, return_tensors="pt",
-                             padding=True, truncation=False)
+                             padding=True, padding_side="right", truncation=False)
         labels = full["input_ids"].clone()
         for i, n in enumerate(pre["attention_mask"].sum(dim=1).tolist()):
+            if full["attention_mask"][i, 0] == 0:
+                raise RuntimeError("batch is left-padded: label mask would be wrong")
             labels[i, :n] = -100
-        if self.processor.tokenizer.pad_token_id is not None:
-            labels[labels == self.processor.tokenizer.pad_token_id] = -100
+        labels[full["attention_mask"] == 0] = -100
         full["labels"] = labels
         return full
 
