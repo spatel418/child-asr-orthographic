@@ -196,6 +196,8 @@ def main():
     pol = Qwen3ASRModel.from_pretrained(args.init, dtype=torch.float32, device_map=None)
     model, processor = pol.model.cuda(), pol.processor
     S.patch_outer_forward(model)
+    model.generation_config.temperature = None   # the shipped 1e-6 fails HF's save check; the shipped file is copied in
+    model.generation_config.pad_token_id = 151643
     ref = Qwen3ASRModel.from_pretrained(args.init, dtype=torch.bfloat16, device_map=None).model.cuda().eval()
     for p in ref.parameters():
         p.requires_grad_(False)
