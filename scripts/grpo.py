@@ -274,7 +274,11 @@ def main():
                 if args.check_logp and chk is None:
                     sc = torch.stack(g.scores, 1)[sl].float()      # [G, T, V], sampler's logits (temp 1)
                     slp = torch.log_softmax(sc, -1).gather(-1, gen[sl, :, None])[..., 0]
-                    chk = float(((lp.detach() - slp).abs() * m[sl]).sum() / m[sl].sum())
+                    dd = (lp.detach() - slp).abs() * m[sl]
+                    chk = {"logp_absdiff": float(dd.sum() / m[sl].sum()), "logp_maxdiff": float(dd.max()),
+                           "logp_mean_sampler": float((slp * m[sl]).sum() / m[sl].sum()),
+                           "logp_mean_forward": float((lp.detach() * m[sl]).sum() / m[sl].sum()),
+                           "same_tensor": bool(torch.equal(lp.detach(), slp))}
                 loss, pg, kl = group_loss(lp, rlp, m[sl], torch.tensor(adv[i], device="cuda", dtype=torch.float32),
                                           args.beta)
                 (loss / len(kept)).backward()
@@ -290,7 +294,7 @@ def main():
                  "kl": float(np.mean(kls)) if kls else 0.0, "grad_norm": gn, "tokens": float(m.sum(1).mean()),
                  "sec_gen": round(t_gen, 2), "sec": round(time.time() - t0, 2), "lr": sched.get_last_lr()[0]}
             if chk is not None:
-                d["logp_absdiff"] = chk
+                d.update(chk)
             if step % 10 == 0 or step <= 5 or args.check_logp:
                 log(d)
             if step % args.val_every == 0:
