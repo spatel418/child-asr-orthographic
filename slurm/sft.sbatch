@@ -26,6 +26,6 @@ RC=$?
 set -e
 if [ "$RC" -eq 0 ] && [ ! -f "$RUN_DIR/DONE" ] && [ -z "${NO_CHAIN:-}" ]; then
   N=$(ls logs/${SLURM_JOB_NAME}_*.out 2>/dev/null | wc -l)
-  if [ "$N" -lt 12 ]; then sbatch --job-name="$SLURM_JOB_NAME" slurm/sft.sbatch "$RUN_DIR" "$@"; echo "resubmitted"; fi
+  if [ "$N" -lt 12 ]; then sbatch --account="$SLURM_JOB_ACCOUNT" --job-name="$SLURM_JOB_NAME" slurm/sft.sbatch "$RUN_DIR" "$@"; echo "resubmitted"; fi
 fi
 exit "$RC"
