@@ -138,6 +138,23 @@ class PassSaver(TrainerCallback):
                                                                   if isinstance(v, (int, float))}}) + "\n")
 
 
+def reweight(rows, w, seed):
+    """Per-corpus re-weighting of each child's clips; every child stays. w[corpus] < 1 keeps that share of the
+    child's clips (at least 1); w > 1 repeats them (int part = full copies, fraction = an extra random share)."""
+    by = {}
+    for r in rows:
+        by.setdefault(r["child"], []).append(r)
+    kept = []
+    for ch, rs in sorted(by.items()):
+        f = w.get(rs[0]["corpus"], 1.0)
+        rng = random.Random(f"{seed}-{ch}")
+        whole, part = int(f), f - int(f)
+        kept += rs * whole
+        if part > 0:
+            kept += rng.sample(rs, max(1, round(part * len(rs))))
+    return sorted(kept, key=lambda r: r["clip_id"])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
@@ -156,6 +173,8 @@ def main():
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-pass-save", action="store_true", help="smoke tests: no per-pass model saves")
+    ap.add_argument("--corpus-weight", default=None,
+                    help="JSON {corpus: w}: w<1 keeps that share of each child's clips, w>1 repeats them (2 = twice); unlisted = 1")
     a = ap.parse_args()
     t_end = time.time() + 60 * a.time_limit_min if a.time_limit_min else 0
     os.makedirs(a.run_dir, exist_ok=True)
@@ -165,6 +184,8 @@ def main():
         keep = set(open(a.children).read().split())
         rows = [r for r in rows if r["child"] in keep]
     rows.sort(key=lambda r: r["clip_id"])
+    if a.corpus_weight:
+        rows = reweight(rows, json.load(open(a.corpus_weight)), a.seed)
     if a.limit:
         rows = random.Random(a.seed).sample(rows, a.limit)
     for r in rows:
@@ -173,6 +194,7 @@ def main():
            "n_children": len({r["child"] for r in rows}),
            "clips_sha256": hashlib.sha256("".join(r["clip_id"] for r in rows).encode()).hexdigest(),
            "children_sha256": hashlib.sha256(open(a.children, "rb").read()).hexdigest() if a.children else None,
+           "corpus_weight_map": json.load(open(a.corpus_weight)) if a.corpus_weight else None,
            "torch": torch.__version__}
     cfg_path = os.path.join(a.run_dir, "config.json")
     if os.path.exists(cfg_path):   # resuming: data and recipe must match
