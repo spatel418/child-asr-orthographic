@@ -127,6 +127,8 @@ class PassSaver(TrainerCallback):
             print(f"time limit at step {state.global_step}: saving checkpoint and stopping", flush=True)
             control.should_save = True
             control.should_training_stop = True
+        elif state.global_step >= state.max_steps:
+            control.should_save = False   # no 12 GB optimizer checkpoint at the end: the pass saves hold the model
         return control
 
     def on_log(self, args, state, control, logs=None, **kw):
@@ -208,6 +210,8 @@ def main():
     tr.train(resume_from_checkpoint=last)
     if tr.state.global_step >= tr.state.max_steps:
         open(os.path.join(a.run_dir, "DONE"), "w").write(f"step {tr.state.global_step}\n")
+        if os.path.isdir(ck):
+            shutil.rmtree(ck)   # resume checkpoint no longer needed (disk is tight)
         print("training finished", flush=True)
 
 
