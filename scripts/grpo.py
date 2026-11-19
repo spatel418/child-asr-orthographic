@@ -101,7 +101,7 @@ def token_logp(model, inputs, seqs, attn, n_prompt, G):
     """Log-prob of each generated token. seqs [G, P+T] (prompt left-padded), attn same shape."""
     out = model(input_ids=seqs, attention_mask=attn,
                 input_features=inputs["input_features"].repeat_interleave(G, 0),
-                feature_attention_mask=inputs["feature_attention_mask"].repeat_interleave(G, 0))
+                feature_attention_mask=inputs["feature_attention_mask"].repeat_interleave(G, 0), use_cache=False)
     logits = out.logits[:, n_prompt - 1: -1].float()
     return torch.log_softmax(logits, -1).gather(-1, seqs[:, n_prompt:, None])[..., 0]
 
@@ -248,7 +248,7 @@ def main():
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                 g = model.generate(**inp, do_sample=True, temperature=args.temperature, top_k=0, top_p=1.0,
                                    num_return_sequences=args.group, max_new_tokens=args.max_new_tokens,
-                                   output_scores=args.check_logp, return_dict_in_generate=True)
+                                   output_scores=args.check_logp)   # the wrapper always returns a dict
             seqs = g.sequences                                      # [B*G, P+T]
             gen = seqs[:, P:]
             m = completion_mask(gen, eos_ids)
