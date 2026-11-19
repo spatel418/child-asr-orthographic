@@ -2,7 +2,7 @@
 # Word GRPO on one H100. No chaining: a run must fit in one job (grpo.py stops at --time-limit-min).
 #   sbatch --job-name=wgrpo-x slurm/grpo.sbatch <run-dir> --init <model dir> --clips ... --children ... --val-clips ...
 #SBATCH --job-name=wgrpo
-#SBATCH --account=p32576
+#SBATCH --account=p32992
 #SBATCH --partition=gengpu
 #SBATCH --gres=gpu:h100:1
 #SBATCH --time=48:00:00
