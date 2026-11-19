@@ -28,6 +28,7 @@ import jiwer
 import librosa
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sft as S  # noqa: E402  (audio paths, prefix target, forward patch, HF file list)
@@ -157,6 +158,7 @@ def main():
     a("--val-n", type=int, default=3000, help="fixed val subset for picking the checkpoint")
     a("--group", type=int, default=8)
     a("--clips-per-step", type=int, default=8)
+    a("--gen-chunk", type=int, default=0, help="sample this many clips at a time (memory); 0: whole step at once")
     a("--temperature", type=float, default=1.0)
     a("--beta", type=float, default=0.03)
     a("--lr", type=float, default=1e-6)
@@ -241,56 +243,76 @@ def main():
                 break
             b = order[s: s + args.clips_per_step]
             t0 = time.time()
-            inp = processor(text=[prompt] * len(b), audio=audio(b), return_tensors="pt", padding=True,
-                            padding_side="left").to("cuda")
-            inp["input_features"] = inp["input_features"].to(torch.bfloat16)
-            P = inp["input_ids"].shape[1]
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                g = model.generate(**inp, do_sample=True, temperature=args.temperature, top_k=0, top_p=1.0,
-                                   num_return_sequences=args.group, max_new_tokens=args.max_new_tokens,
-                                   output_scores=args.check_logp)   # the wrapper always returns a dict
-            seqs = g.sequences                                      # [B*G, P+T]
-            gen = seqs[:, P:]
-            m = completion_mask(gen, eos_ids)
-            seqs = torch.where(torch.cat([torch.ones_like(seqs[:, :P]), m.long()], 1).bool(), seqs,
-                               torch.full_like(seqs, pad_id))
-            attn = torch.cat([inp["attention_mask"].repeat_interleave(args.group, 0), m.long()], 1)
-            hyps = processor.batch_decode(gen * m.long() + pad_id * (1 - m.long()), skip_special_tokens=True)
-            r = -np.array([clip_wer(row["_ref"], h) for row, h in
-                           zip([x for x in b for _ in range(args.group)], hyps)]).reshape(len(b), args.group)
+            # Sample in chunks of --gen-chunk clips (memory); each chunk keeps its own left-padded prompt length P.
+            ch = args.gen_chunk or len(b)
+            rolls, rs = [], []
+            for c in range(0, len(b), ch):
+                cb = b[c: c + ch]
+                inp = processor(text=[prompt] * len(cb), audio=audio(cb), return_tensors="pt", padding=True,
+                                padding_side="left").to("cuda")
+                inp["input_features"] = inp["input_features"].to(torch.bfloat16)
+                P = inp["input_ids"].shape[1]
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    g = model.generate(**inp, do_sample=True, temperature=args.temperature, top_k=0, top_p=1.0,
+                                       num_return_sequences=args.group, max_new_tokens=args.max_new_tokens,
+                                       output_scores=args.check_logp)   # the wrapper always returns a dict
+                seqs = g.sequences                                      # [b*G, P+T]
+                gen = seqs[:, P:]
+                m = completion_mask(gen, eos_ids)
+                seqs = torch.where(torch.cat([torch.ones_like(seqs[:, :P]), m.long()], 1).bool(), seqs,
+                                   torch.full_like(seqs, pad_id))
+                attn = torch.cat([inp["attention_mask"].repeat_interleave(args.group, 0), m.long()], 1)
+                hyps = processor.batch_decode(gen * m.long() + pad_id * (1 - m.long()), skip_special_tokens=True)
+                rs.append(-np.array([clip_wer(row["_ref"], h) for row, h in
+                                     zip([x for x in cb for _ in range(args.group)], hyps)]).reshape(len(cb), args.group))
+                rolls.append(dict(inp={k: inp[k] for k in ("input_features", "feature_attention_mask")},
+                                  seqs=seqs, attn=attn, m=m, gen=gen, P=P, n=len(cb),
+                                  scores=g.scores if (args.check_logp and c == 0) else None))
+                del g
+            r = np.concatenate(rs, 0)
             adv, keep, solved = group_adv(r)
             t_gen = time.time() - t0
 
             opt.zero_grad(set_to_none=True)
             kept = np.flatnonzero(keep)
             pgs, kls, chk = [], [], None
-            for i in kept:
-                sl = slice(i * args.group, (i + 1) * args.group)
-                one = {k: inp[k][i: i + 1] for k in ("input_features", "feature_attention_mask")}
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    lp = token_logp(model, one, seqs[sl], attn[sl], P, args.group)
-                    with torch.no_grad():
-                        rlp = token_logp(ref, one, seqs[sl], attn[sl], P, args.group)
-                if args.check_logp and chk is None:
-                    sc = torch.stack(g.scores, 1)[sl].float()      # [G, T, V], sampler's logits (temp 1)
-                    slp = torch.log_softmax(sc, -1).gather(-1, gen[sl, :, None])[..., 0]
-                    dd = (lp.detach() - slp).abs() * m[sl]
-                    chk = {"logp_absdiff": float(dd.sum() / m[sl].sum()), "logp_maxdiff": float(dd.max()),
-                           "logp_mean_sampler": float((slp * m[sl]).sum() / m[sl].sum()),
-                           "logp_mean_forward": float((lp.detach() * m[sl]).sum() / m[sl].sum()),
-                           "same_tensor": bool(torch.equal(lp.detach(), slp))}
-                loss, pg, kl = group_loss(lp, rlp, m[sl], torch.tensor(adv[i], device="cuda", dtype=torch.float32),
-                                          args.beta)
-                (loss / len(kept)).backward()
-                pgs.append(float(pg))
-                kls.append(float(kl))
+            base = 0
+            for ro in rolls:
+                for j in range(ro["n"]):
+                    i = base + j
+                    if not keep[i]:
+                        continue
+                    sl = slice(j * args.group, (j + 1) * args.group)
+                    one = {k: v[j: j + 1] for k, v in ro["inp"].items()}
+                    seqs, attn, m, gen, P = ro["seqs"], ro["attn"], ro["m"], ro["gen"], ro["P"]
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        lp = token_logp(model, one, seqs[sl], attn[sl], P, args.group)
+                        with torch.no_grad():
+                            rlp = token_logp(ref, one, seqs[sl], attn[sl], P, args.group)
+                    if ro["scores"] is not None and chk is None:
+                        sc = torch.stack(ro["scores"], 1)[sl].float()   # [G, T, V], sampler's logits (temp 1)
+                        slp = torch.log_softmax(sc, -1).gather(-1, gen[sl, :, None])[..., 0]
+                        dd = (lp.detach() - slp).abs() * m[sl]
+                        chk = {"logp_absdiff": float(dd.sum() / m[sl].sum()), "logp_maxdiff": float(dd.max()),
+                               "logp_mean_sampler": float((slp * m[sl]).sum() / m[sl].sum()),
+                               "logp_mean_forward": float((lp.detach() * m[sl]).sum() / m[sl].sum()),
+                               "same_tensor": bool(torch.equal(lp.detach(), slp))}
+                    loss, pg, kl = group_loss(lp, rlp, m[sl],
+                                              torch.tensor(adv[i], device="cuda", dtype=torch.float32), args.beta)
+                    (loss / len(kept)).backward()
+                    pgs.append(float(pg))
+                    kls.append(float(kl))
+                base += ro["n"]
+            m = torch.cat([F.pad(ro["m"], (0, max(x["m"].shape[1] for x in rolls) - ro["m"].shape[1]))
+                           for ro in rolls], 0)   # for the tokens stat only
+            del rolls, rs
             gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)) if len(kept) else 0.0
             if len(kept):
                 opt.step()
             sched.step()
             step += 1
             d = {"step": step, "epoch": ep, "reward": float(r.mean()), "wer_sampled": float(-r.mean()),
-                 "kept": float(keep.mean()), "solved": float(solved.mean()), "pg": float(np.mean(pgs)) if pgs else 0.0,
+                 "kept": float(keep.mean()), "n_kept": int(len(kept)), "solved": float(solved.mean()), "pg": float(np.mean(pgs)) if pgs else 0.0,
                  "kl": float(np.mean(kls)) if kls else 0.0, "grad_norm": gn, "tokens": float(m.sum(1).mean()),
                  "sec_gen": round(t_gen, 2), "sec": round(time.time() - t0, 2), "lr": sched.get_last_lr()[0]}
             if chk is not None:

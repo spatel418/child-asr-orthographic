@@ -14,6 +14,7 @@ cd /projects/p32576/simron/repos/child-asr-orthographic
 RUN_DIR=$1; shift
 export HF_HOME=/projects/p32576/simron/hf_cache HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 unset TRANSFORMERS_CACHE
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 PY=/projects/p32576/simron/envs/pasketti-word/bin/python
 echo "job $SLURM_JOB_ID host $(hostname) commit $(cat .git/$(cut -d" " -f2 .git/HEAD) | cut -c1-7) run $RUN_DIR"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
