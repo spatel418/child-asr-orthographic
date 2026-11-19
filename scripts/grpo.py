@@ -161,6 +161,8 @@ def main():
     a("--gen-chunk", type=int, default=0, help="sample this many clips at a time (memory); 0: whole step at once")
     a("--temperature", type=float, default=1.0)
     a("--beta", type=float, default=0.03)
+    a("--wer-cap", type=float, default=0.0, help="reward = -min(WER, cap); 0: not capped")
+    a("--ce-coef", type=float, default=0.0, help="add this x CE on the reference transcript (SFT loss); 0: off")
     a("--lr", type=float, default=1e-6)
     a("--warmup-steps", type=int, default=20)
     a("--grad-clip", type=float, default=1.0)
@@ -209,6 +211,8 @@ def main():
     eos_ids = sorted({i for i in [tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>"),
                                   tok.convert_tokens_to_ids("<|endoftext|>")] if isinstance(i, int) and i >= 0})
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else eos_ids[0]
+    collate = S.Collator(processor, prompt[: -len(S.PREFIX_TARGET)])   # SFT's batch builder (target = prefix + ref)
+    assert prompt.endswith(S.PREFIX_TARGET)
 
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.0)
     steps_per_epoch = math.ceil(len(rows) / args.clips_per_step)
@@ -263,13 +267,14 @@ def main():
                                    torch.full_like(seqs, pad_id))
                 attn = torch.cat([inp["attention_mask"].repeat_interleave(args.group, 0), m.long()], 1)
                 hyps = processor.batch_decode(gen * m.long() + pad_id * (1 - m.long()), skip_special_tokens=True)
-                rs.append(-np.array([clip_wer(row["_ref"], h) for row, h in
-                                     zip([x for x in cb for _ in range(args.group)], hyps)]).reshape(len(cb), args.group))
+                rs.append(np.array([clip_wer(row["_ref"], h) for row, h in
+                                    zip([x for x in cb for _ in range(args.group)], hyps)]).reshape(len(cb), args.group))
                 rolls.append(dict(inp={k: inp[k] for k in ("input_features", "feature_attention_mask")},
                                   seqs=seqs, attn=attn, m=m, gen=gen, P=P, n=len(cb),
                                   scores=g.scores if (args.check_logp and c == 0) else None))
                 del g
-            r = np.concatenate(rs, 0)
+            w = np.concatenate(rs, 0)                                   # sampled WERs [B, G]
+            r = -(np.minimum(w, args.wer_cap) if args.wer_cap > 0 else w)
             adv, keep, solved = group_adv(r)
             t_gen = time.time() - t0
 
@@ -303,18 +308,34 @@ def main():
                     pgs.append(float(pg))
                     kls.append(float(kl))
                 base += ro["n"]
+            ce = None
+            if args.ce_coef > 0:   # CE on the human transcript (as in SFT), mean over this step's clips
+                ces = []
+                for c in range(0, len(b), ch):
+                    cb = b[c: c + ch]
+                    bt = collate([{"audio": x["_audio"], "target": S.PREFIX_TARGET + x["ref"]} for x in cb]).to("cuda")
+                    bt["input_features"] = bt["input_features"].to(torch.bfloat16)
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        out = model(**bt, use_cache=False)
+                    (args.ce_coef * out.loss * len(cb) / len(b)).backward()
+                    ces.append(float(out.loss) * len(cb))
+                    del out, bt
+                ce = sum(ces) / len(b)
             m = torch.cat([F.pad(ro["m"], (0, max(x["m"].shape[1] for x in rolls) - ro["m"].shape[1]))
                            for ro in rolls], 0)   # for the tokens stat only
             del rolls, rs
-            gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)) if len(kept) else 0.0
-            if len(kept):
+            upd = len(kept) or ce is not None
+            gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)) if upd else 0.0
+            if upd:
                 opt.step()
             sched.step()
             step += 1
-            d = {"step": step, "epoch": ep, "reward": float(r.mean()), "wer_sampled": float(-r.mean()),
+            d = {"step": step, "epoch": ep, "reward": float(r.mean()), "wer_sampled": float(w.mean()),
                  "kept": float(keep.mean()), "n_kept": int(len(kept)), "solved": float(solved.mean()), "pg": float(np.mean(pgs)) if pgs else 0.0,
                  "kl": float(np.mean(kls)) if kls else 0.0, "grad_norm": gn, "tokens": float(m.sum(1).mean()),
                  "sec_gen": round(t_gen, 2), "sec": round(time.time() - t0, 2), "lr": sched.get_last_lr()[0]}
+            if ce is not None:
+                d["ce"] = ce
             if chk is not None:
                 d.update(chk)
             if step % 10 == 0 or step <= 5 or args.check_logp:
