@@ -2,7 +2,7 @@
 # Transcribe an eval list with a Qwen3-ASR snapshot (vLLM). Outputs stay in scratch (mode 600).
 #   sbatch slurm/transcribe.sbatch --clips <list.jsonl> --model <snapshot dir> --out <hyps.jsonl> [--limit N]
 #SBATCH --job-name=wtrans
-#SBATCH --account=p32576
+#SBATCH --account=p32992
 #SBATCH --partition=gengpu
 #SBATCH --gres=gpu:h100:1
 #SBATCH --time=03:00:00

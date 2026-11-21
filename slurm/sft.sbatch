@@ -4,7 +4,7 @@
 #   sbatch slurm/sft.sbatch RUNS/x --clips ... --model ... [--children ...] --epochs 5
 #   TLIM=20 NO_CHAIN=1 sbatch --time=00:40:00 slurm/sft.sbatch RUNS/smoke ... --max-steps 50
 #SBATCH --job-name=wsft
-#SBATCH --account=p32576
+#SBATCH --account=p32992
 #SBATCH --partition=gengpu
 #SBATCH --gres=gpu:h100:1
 #SBATCH --time=48:00:00
