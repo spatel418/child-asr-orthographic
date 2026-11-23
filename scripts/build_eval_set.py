@@ -26,9 +26,10 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--split", default="val", choices=["train", "val", "testA", "testB", "testC"])
     ap.add_argument("--out", required=True)
+    ap.add_argument("--open-test", action="store_true", help="the one-time final test (research log 2026-11-22 plan)")
     a = ap.parse_args()
-    if a.split.startswith("test"):
-        raise SystemExit("test sets are opened once, at the end: refuse (edit this guard only on that day)")
+    if a.split.startswith("test") and not a.open_test:
+        raise SystemExit("test sets are opened once, at the end: refuse without --open-test")
 
     kids = set(open(os.path.join(a.data, "splits", "orthographic", "v1", f"{a.split}.txt")).read().split())
     path = {}
@@ -48,8 +49,8 @@ def main():
             drop["no_timing"] += 1
         elif flags & SKIP_WORD_FLAGS:
             drop["flag:" + sorted(flags & SKIP_WORD_FLAGS)[0]] += 1
-        elif r.get("sip_sealed"):
-            raise SystemExit("sealed child in a non-test split: stop")
+        elif r.get("sip_sealed") and a.split != "testC":
+            raise SystemExit("sealed child outside testC: stop")
         else:
             src = {"path": path[r["clip_id"]]} if r["clip_id"] in path else \
                 {"source_path": r["source_path"], "start": r["start"], "end": r["end"]}
